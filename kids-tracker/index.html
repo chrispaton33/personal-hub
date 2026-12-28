@@ -197,7 +197,7 @@ async function getValidToken(auth) {
 // Google Sheets API
 // ─────────────────────────────────────────────────────────────────────────────
 const defaults = {
-  name: "Champion", balance: 0, income: [], expenses: [],
+  name: "Emilio", balance: 0, income: [], expenses: [],
   investPot: 0, pocketAmount: 2, investRate: 5,
   lastPocketDate: null, lastInvestDate: null,
 };
@@ -289,26 +289,35 @@ async function saveToSheets(token, appState) {
     `Expenses!A${expenseRows.length + 1}:F10000`,
   ]});
 }
-// Decide which copy is newer when the phone cache and the Sheet disagree.
-// Newer wins, so offline/expired-session changes are never overwritten by an older Sheet.
-function pickNewer(local, sheet) {
-  const lu = local.updatedAt || 0, su = sheet.updatedAt || 0;
-  if (lu !== su) return lu > su ? "local" : "sheet";
-  // Older data with no timestamps: local wins only if it holds entries the Sheet lacks
-  const sheetIds = new Set([...sheet.income, ...sheet.expenses].map(x => String(x.id)));
-  const localHasNew = [...local.income, ...local.expenses].some(x => !sheetIds.has(String(x.id)));
-  const laterPocket = (local.lastPocketDate || "") > (sheet.lastPocketDate || "");
-  return (localHasNew || laterPocket) ? "local" : "sheet";
+// Decide what to do when the phone cache and the Sheet disagree.
+// Never silently overwrite one real history with another:
+//   "local"    phone has entries the Sheet lacks (or deliberate newer change) -> push phone up
+//   "sheet"    Sheet is the source of truth                                    -> use Sheet
+//   "conflict" BOTH have entries the other lacks (two different histories)    -> ask the user
+function entryIds(st) { return new Set([...(st.income || []), ...(st.expenses || [])].map(x => String(x.id))); }
+function compareStates(local, sheet) {
+  const L = entryIds(local), S = entryIds(sheet);
+  if (L.size === 0 && S.size > 0) return "sheet";            // an empty/new device never overwrites real data
+  const localExtra = [...L].some(id => !S.has(id));
+  const sheetExtra = [...S].some(id => !L.has(id));
+  if (localExtra && sheetExtra) return "conflict";
+  if (localExtra) return "local";
+  const localNewer = (local.updatedAt || 0) > (sheet.updatedAt || 0);
+  return localNewer ? "local" : "sheet";                      // same entries, or phone deleted something later
 }
-// Run on open (or after reconnecting): reconcile phone cache with Sheet, push up if local is newer
+// Run on open (or after reconnecting)
 async function syncOnOpen(token) {
   const sheet = await loadFromSheets(token);
   const local = getCachedState();
-  if (pickNewer(local, sheet) === "local") {
-    await saveToSheets(token, local);
-    return local;
+  const verdict = compareStates(local, sheet);
+  if (verdict === "local") { await saveToSheets(token, local); return { state: local }; }
+  if (verdict === "conflict") {
+    try { localStorage.setItem("aspire_kids_phone_copy", JSON.stringify(local)); } catch {}   // never lose the phone's version
+    return { state: sheet, conflict: { local, sheet } };
   }
-  return sheet;
+  // Sheet wins and already contains everything on the phone, so bring the phone cache in line
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify(sheet)); } catch {}
+  return { state: sheet };
 }
 // Shrink a photo so it fits in a Sheet cell. Returns a JPEG data URL.
 function compressImage(dataUrl, maxDim, quality) {
@@ -556,6 +565,35 @@ function ReceiptModal({ onConfirm, onClose }) {
   );
 }
 
+function ConflictModal({ conflict, onSheet, onPhone }) {
+  const sum = (st) => {
+    const dates = [...(st.income || []), ...(st.expenses || [])].map(x => x.date || "").sort();
+    return { bal: fmt(st.balance), n: dates.length, rate: fmt(st.pocketAmount), last: dates.length ? dates[dates.length - 1] : "—" };
+  };
+  const a = sum(conflict.sheet), b = sum(conflict.local);
+  const Box = ({ title, d, onClick, btn }) => (
+    <div style={{ ...S.card, marginBottom: 12, padding: "12px 16px 16px" }}>
+      <div style={S.cardTitle}>{title}</div>
+      <div style={{ fontSize: 13, fontWeight: 700, color: LEGO.black, lineHeight: 1.7, marginBottom: 10 }}>
+        Balance <b>{d.bal}</b> · {d.n} entries<br />Pocket money {d.rate}/wk · latest entry {d.last}
+      </div>
+      <button style={S.btnPrimary} onClick={onClick}>{btn}</button>
+    </div>
+  );
+  return (
+    <div style={S.overlay}>
+      <div style={{ ...S.modal, maxHeight: "92vh", overflowY: "auto" }}>
+        <div style={S.modalTitle}>⚠️ TWO VERSIONS FOUND</div>
+        <div style={{ fontSize: 13, fontWeight: 700, color: "rgba(0,0,0,0.6)", marginBottom: 12 }}>
+          This device and the Google Sheet have different histories. Pick the one to keep. (A copy of this device's version is saved either way.)
+        </div>
+        <Box title="📄 GOOGLE SHEET" d={a} onClick={onSheet} btn="Keep the Sheet" />
+        <Box title="📱 THIS DEVICE" d={b} onClick={onPhone} btn="Keep this device" />
+      </div>
+    </div>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Receive Modal — Christmas / birthday / gift money
 // ─────────────────────────────────────────────────────────────────────────────
@@ -781,6 +819,7 @@ function App() {
   const [showReceipt,    setShowReceipt]    = useState(false);
   const [showInvest,     setShowInvest]     = useState(false);
   const [showReceive,    setShowReceive]    = useState(false);
+  const [conflict,       setConflict]       = useState(null);
   const [parentUnlocked, setParentUnlocked] = useState(false);
   const [gift,           setGift]           = useState({ label: "", amount: "" });
   const [pf,             setPf]             = useState({ name: defaults.name, pocketAmount: defaults.pocketAmount, investRate: defaults.investRate });
@@ -802,8 +841,10 @@ function App() {
     // Apply accrual (weekly pocket money etc). If it changed anything, let the auto-save
     // run straight away so the new entries reach the phone cache AND the Sheet.
     const applyState = (raw) => {
-      const { state: accrued, changed } = applyAccrual({ ...defaults, ...raw });
-      skipSaveRef.current = !changed;
+      // One-time rename: saved data still says the old default name "Champion"
+      const renamed = raw && raw.name === "Champion";
+      const { state: accrued, changed } = applyAccrual({ ...defaults, ...raw, ...(renamed ? { name: "Emilio", updatedAt: Date.now() } : {}) });
+      skipSaveRef.current = !(changed || renamed);
       setState(accrued);
       setPf({ name: accrued.name, pocketAmount: accrued.pocketAmount, investRate: accrued.investRate });
     };
@@ -820,12 +861,12 @@ function App() {
       const newAuth = { access_token: accessToken, refresh_token: null, expires_at: Date.now() + expiresIn * 1000 };
       storeAuth(newAuth); setAuth(newAuth);
       syncOnOpen(accessToken)
-        .then(data => { applyState(data); setLoading(false); })
+        .then(r => { applyState(r.state); if (r.conflict) setConflict(r.conflict); setLoading(false); })
         .catch((err) => useCache("Connected to Google but couldn't sync. " + (err?.message ?? "")));
     } else if (auth && IS_CONFIGURED) {
       if (tokenIsLive(auth)) {
         syncOnOpen(auth.access_token)
-          .then(data => { applyState(data); setLoading(false); })
+          .then(r => { applyState(r.state); if (r.conflict) setConflict(r.conflict); setLoading(false); })
           .catch((err) => useCache("Couldn't reach Google Sheets — using saved data. " + (err?.message ?? "")));
       } else if (canTrySilent()) {
         initiateGoogleAuth("silent");          // quick automatic refresh, then comes straight back
@@ -868,6 +909,17 @@ function App() {
     pop();
   };
   const addReceived = ({ label, amount, type, date }) => { addIncome(label, amount, type, date); setShowReceive(false); };
+  const keepSheetVersion = () => {
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(state)); } catch {}
+    setConflict(null);
+  };
+  const keepPhoneVersion = () => {
+    const { state: acc } = applyAccrual({ ...defaults, ...conflict.local });
+    skipSaveRef.current = false;
+    setState({ ...acc, updatedAt: Date.now() });
+    setPf({ name: acc.name, pocketAmount: acc.pocketAmount, investRate: acc.investRate });
+    setConflict(null);
+  };
   const syncNow = async () => {
     const token = await getValidToken(auth);
     if (!token) { initiateGoogleAuth("reconnect"); return; }
@@ -965,6 +1017,7 @@ function App() {
       )}
       {showReceipt && <ReceiptModal onConfirm={addExpense} onClose={() => setShowReceipt(false)} />}
       {showInvest  && <InvestModal balance={state.balance} rate={state.investRate} onConfirm={doInvest} onClose={() => setShowInvest(false)} />}
+      {conflict && <ConflictModal conflict={conflict} onSheet={keepSheetVersion} onPhone={keepPhoneVersion} />}
       {showReceive && <ReceiveModal onConfirm={addReceived} onClose={() => setShowReceive(false)} />}
 
       {/* ── HOME TAB ──────────────────────────────────────────────────────── */}
