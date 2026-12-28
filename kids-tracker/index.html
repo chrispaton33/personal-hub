@@ -100,19 +100,26 @@ function applyAccrual(state) {
   let changed = false;
 
   if (state.pocketAmount > 0) {
-    const last  = state.lastPocketDate ? new Date(state.lastPocketDate) : null;
-    const days  = last ? Math.floor((now - last) / 86400000) : 999;
-    const weeks = Math.floor(days / 7);
-    if (weeks > 0) {
-      const earned = weeks * state.pocketAmount;
-      ns.balance  = (ns.balance || 0) + earned;
-      ns.income   = [...ns.income, {
-        id: Date.now() + "p",
-        label: `Pocket money${weeks > 1 ? ` (×${weeks} wks)` : ""}`,
-        amount: earned, date: todayStr(), type: "pocket",
-      }];
+    if (!state.lastPocketDate) {
+      // Fresh tracker with no history: start the weekly clock today (don't back-pay 140+ weeks)
       ns.lastPocketDate = todayStr();
       changed = true;
+    } else {
+      const lastMs = Date.parse(state.lastPocketDate);
+      const days   = Math.floor((now - lastMs) / 86400000);
+      const weeks  = Math.floor(days / 7);
+      if (weeks > 0) {
+        const earned = weeks * state.pocketAmount;
+        ns.balance  = (ns.balance || 0) + earned;
+        ns.income   = [...ns.income, {
+          id: Date.now() + "p",
+          label: `Pocket money${weeks > 1 ? ` (×${weeks} wks)` : ""}`,
+          amount: earned, date: todayStr(), type: "pocket",
+        }];
+        // Advance by WHOLE weeks only, so leftover days carry over instead of being lost
+        ns.lastPocketDate = new Date(lastMs + weeks * 7 * 86400000).toISOString().split("T")[0];
+        changed = true;
+      }
     }
   }
 
@@ -138,6 +145,7 @@ function applyAccrual(state) {
       }
     }
   }
+  if (changed) ns.updatedAt = Date.now();
   return { state: ns, changed };
 }
 
@@ -154,25 +162,35 @@ function base64urlEncode(buffer) {
 // Safari so the PKCE verifier is always missing on return.
 // Implicit flow returns the token directly in the URL hash — no exchange,
 // no client_secret, no verifier storage needed.
-function initiateGoogleAuth() {
+// mode: "consent" = first-time connect (shows consent screen)
+//       "reconnect" = user tapped Reconnect (Google only asks if it needs to)
+//       "silent" = automatic refresh on app open (prompt=none — no UI if Google session is alive)
+function initiateGoogleAuth(mode = "consent") {
   const oauthState = Math.random().toString(36).slice(2);
   localStorage.setItem("oauth_state", oauthState);
+  if (mode === "silent") localStorage.setItem("silent_attempt", String(Date.now()));
   const redirectUri = window.location.href.split("?")[0].split("#")[0];
-  const params = new URLSearchParams({
+  const p = {
     client_id: GOOGLE_CLIENT_ID, redirect_uri: redirectUri,
-    response_type: "token", scope: SCOPES,
-    state: oauthState, prompt: "consent",
-  });
-  window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
+    response_type: "token", scope: SCOPES, state: oauthState,
+  };
+  if (mode === "consent") p.prompt = "consent";
+  if (mode === "silent")  p.prompt = "none";
+  window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams(p)}`;
 }
+// Don't loop: allow one silent attempt per 2 minutes
+function canTrySilent() {
+  const t = parseInt(localStorage.getItem("silent_attempt") || "0", 10);
+  return Date.now() - t > 120000;
+}
+const tokenIsLive = (auth) => !!auth && Date.now() < auth.expires_at - 60_000;
 function getStoredAuth() { try { return JSON.parse(localStorage.getItem(AUTH_KEY)); } catch { return null; } }
 function storeAuth(a) { localStorage.setItem(AUTH_KEY, JSON.stringify(a)); }
 function clearAuth()  { localStorage.removeItem(AUTH_KEY); }
-async function getValidToken(auth, setAuth) {
-  if (!auth) return null;
-  // Implicit flow has no refresh token — if expired, clear auth so UI prompts reconnect
-  if (Date.now() < auth.expires_at - 60_000) return auth.access_token;
-  clearAuth(); setAuth(null); return null;
+async function getValidToken(auth) {
+  // Implicit flow has no refresh token. Tokens last ~1 hour; when expired we return null
+  // and the UI shows "Reconnect" (we keep the auth record so we know a connection existed).
+  return tokenIsLive(auth) ? auth.access_token : null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,37 +236,99 @@ async function loadFromSheets(token) {
     investRate:     parseFloat(settings.investRate)   || 5,
     lastPocketDate: settings.lastPocketDate || null,
     lastInvestDate: settings.lastInvestDate || null,
+    updatedAt:      parseFloat(settings.updatedAt)    || 0,
     income, expenses,
   };
 }
+// Google Sheets cells hold max 50,000 characters. A receipt photo is stored as text, so
+// anything bigger can't live in the Sheet (it stays on the device only).
+const MAX_CELL = 45000;
+async function sheetsCall(path, token, body) {
+  const res = await fetch(`${SHEETS_URL}/${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const e = await res.json().catch(() => ({}));
+    throw new Error(`Sheets ${res.status}: ${e?.error?.message ?? res.statusText}`);
+  }
+}
 async function saveToSheets(token, appState) {
-  const H = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
-  await fetch(`${SHEETS_URL}/values:batchClear`, {
-    method: "POST", headers: H,
-    body: JSON.stringify({ ranges: ["Settings!A1:B20", "Income!A1:F10000", "Expenses!A1:F10000"] }),
+  const settingsRows = [
+    ["key","value"],["name",appState.name],["balance",String(appState.balance)],
+    ["investPot",String(appState.investPot)],["pocketAmount",String(appState.pocketAmount)],
+    ["investRate",String(appState.investRate)],
+    ["lastPocketDate",appState.lastPocketDate??""],["lastInvestDate",appState.lastInvestDate??""],
+    ["updatedAt",String(appState.updatedAt||0)],
+  ];
+  const incomeRows = [
+    ["id","label","amount","date","type"],
+    ...(appState.income??[]).map(i=>[String(i.id),i.label,String(i.amount),i.date,i.type]),
+  ];
+  const expenseRows = [
+    ["id","label","amount","date","photo"],
+    ...(appState.expenses??[]).map(e=>[
+      String(e.id),e.label,String(e.amount),e.date,
+      e.photo && e.photo.length <= MAX_CELL ? e.photo : (e.photo ? "(photo kept on device)" : ""),
+    ]),
+  ];
+  // 1) WRITE first. If this fails we throw and nothing has been cleared.
+  await sheetsCall("values:batchUpdate", token, {
+    valueInputOption: "RAW",
+    data: [
+      { range: "Settings!A1", values: settingsRows },
+      { range: "Income!A1",   values: incomeRows },
+      { range: "Expenses!A1", values: expenseRows },
+    ],
   });
-  await fetch(`${SHEETS_URL}/values:batchUpdate`, {
-    method: "POST", headers: H,
-    body: JSON.stringify({
-      valueInputOption: "RAW",
-      data: [
-        { range: "Settings!A1", values: [
-          ["key","value"],["name",appState.name],["balance",String(appState.balance)],
-          ["investPot",String(appState.investPot)],["pocketAmount",String(appState.pocketAmount)],
-          ["investRate",String(appState.investRate)],
-          ["lastPocketDate",appState.lastPocketDate??""],["lastInvestDate",appState.lastInvestDate??""],
-        ]},
-        { range: "Income!A1", values: [
-          ["id","label","amount","date","type"],
-          ...(appState.income??[]).map(i=>[String(i.id),i.label,String(i.amount),i.date,i.type]),
-        ]},
-        { range: "Expenses!A1", values: [
-          ["id","label","amount","date","photo"],
-          ...(appState.expenses??[]).map(e=>[String(e.id),e.label,String(e.amount),e.date,e.photo??""]),
-        ]},
-      ],
-    }),
+  // 2) Then clear only leftover rows below the new data (e.g. after a delete)
+  await sheetsCall("values:batchClear", token, { ranges: [
+    `Settings!A${settingsRows.length + 1}:B50`,
+    `Income!A${incomeRows.length + 1}:F10000`,
+    `Expenses!A${expenseRows.length + 1}:F10000`,
+  ]});
+}
+// Decide which copy is newer when the phone cache and the Sheet disagree.
+// Newer wins, so offline/expired-session changes are never overwritten by an older Sheet.
+function pickNewer(local, sheet) {
+  const lu = local.updatedAt || 0, su = sheet.updatedAt || 0;
+  if (lu !== su) return lu > su ? "local" : "sheet";
+  // Older data with no timestamps: local wins only if it holds entries the Sheet lacks
+  const sheetIds = new Set([...sheet.income, ...sheet.expenses].map(x => String(x.id)));
+  const localHasNew = [...local.income, ...local.expenses].some(x => !sheetIds.has(String(x.id)));
+  const laterPocket = (local.lastPocketDate || "") > (sheet.lastPocketDate || "");
+  return (localHasNew || laterPocket) ? "local" : "sheet";
+}
+// Run on open (or after reconnecting): reconcile phone cache with Sheet, push up if local is newer
+async function syncOnOpen(token) {
+  const sheet = await loadFromSheets(token);
+  const local = getCachedState();
+  if (pickNewer(local, sheet) === "local") {
+    await saveToSheets(token, local);
+    return local;
+  }
+  return sheet;
+}
+// Shrink a photo so it fits in a Sheet cell. Returns a JPEG data URL.
+function compressImage(dataUrl, maxDim, quality) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = () => reject(new Error("Couldn't read that image"));
+    img.src = dataUrl;
   });
+}
+async function makeStoredPhoto(dataUrl) {
+  let dim = 640, q = 0.55, out = await compressImage(dataUrl, dim, q);
+  while (out.length > MAX_CELL && dim > 240) { dim = Math.round(dim * 0.8); q = Math.max(0.3, q - 0.08); out = await compressImage(dataUrl, dim, q); }
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -331,101 +411,207 @@ function PinModal({ onSuccess, onClose }) {
 // Receipt Modal
 // ─────────────────────────────────────────────────────────────────────────────
 function ReceiptModal({ onConfirm, onClose }) {
-  const [photo,    setPhoto]    = useState(null);
+  const [mode,     setMode]     = useState(null);   // null = choose · "photo" · "manual"
+  const [photo,    setPhoto]    = useState(null);   // small copy that gets stored
   const [scanning, setScanning] = useState(false);
   const [result,   setResult]   = useState(null);
   const [error,    setError]    = useState(null);
   const [amount,   setAmount]   = useState("");
   const [label,    setLabel]    = useState("");
-  const fileRef = useRef();
+  const [date,     setDate]     = useState(todayStr());
+  const cameraRef = useRef();
+  const uploadRef = useRef();
 
   const handleFile = async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    const reader = new FileReader();
-    reader.onload = async (ev) => {
-      const b64 = ev.target.result;
-      setPhoto(b64); setResult(null); setError(null); setAmount(""); setLabel("");
-      setScanning(true);
+    const input = e.target;
+    const f = input.files && input.files[0];
+    if (!f) return;
+    setMode("photo"); setPhoto(null); setResult(null); setError(null);
+    setAmount(""); setLabel(""); setScanning(true);
+    try {
+      const raw = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(r.result);
+        r.onerror = () => rej(new Error("read failed"));
+        r.readAsDataURL(f);
+      });
+      const forAI  = await compressImage(raw, 1280, 0.7);   // bigger copy for reading
+      const stored = await makeStoredPhoto(raw);            // small copy that fits in the Sheet
+      setPhoto(stored);
       try {
-        const parsed = await readReceiptWithAI(b64); setResult(parsed);
+        const parsed = await readReceiptWithAI(forAI); setResult(parsed);
         if (parsed.total != null) setAmount(String(parsed.total));
         if (parsed.store) setLabel(parsed.store);
-      } catch { setError("Couldn't read the receipt automatically. Enter the amount below."); }
-      finally { setScanning(false); }
-    };
-    reader.readAsDataURL(f);
+        if (parsed.date)  setDate(parsed.date);
+      } catch { setError("Couldn't read the receipt automatically — enter the details below."); }
+    } catch {
+      setError("Couldn't open that file. Try another photo, or enter it manually.");
+    } finally { setScanning(false); input.value = ""; }
   };
-  const canConfirm = amount && !isNaN(parseFloat(amount)) && parseFloat(amount) > 0;
+
+  const amt        = parseFloat(amount);
+  const canConfirm = !isNaN(amt) && amt > 0 && (mode !== "manual" || label.trim().length > 0);
+  const showFields = mode === "manual" || (mode === "photo" && !scanning);
 
   return (
     <div style={S.overlay}>
       <div style={{ ...S.modal, maxHeight: "90vh", overflowY: "auto" }}>
-        {/* Studs */}
         <div style={S.studsRow}>
           {[1,2,3].map(i => <div key={i} style={S.stud} />)}
         </div>
         <div style={S.modalTitle}>🧾 ADD EXPENSE</div>
 
-        <div style={S.photoZone} onClick={() => fileRef.current.click()}>
-          {photo ? (
-            <img src={photo} alt="receipt" style={{ width: "100%", borderRadius: 8, maxHeight: 200, objectFit: "cover" }} />
-          ) : (
-            <div style={S.photoPlaceholder}>
-              <span style={{ fontSize: 36 }}>📷</span>
-              <span style={{ fontSize: 14, marginTop: 6, fontWeight: 700, color: LEGO.black }}>Tap to photograph receipt</span>
-              <span style={{ fontSize: 11, opacity: 0.5, marginTop: 2, color: LEGO.black }}>AI will read it automatically</span>
-            </div>
-          )}
-        </div>
-        <input ref={fileRef} type="file" accept="image/*" capture="environment"
+        {/* Hidden pickers: camera, and photo library / files */}
+        <input ref={cameraRef} type="file" accept="image/*" capture="environment"
+          style={{ display: "none" }} onChange={handleFile} />
+        <input ref={uploadRef} type="file" accept="image/*"
           style={{ display: "none" }} onChange={handleFile} />
 
-        {scanning && (
-          <div style={S.scanningBox}>
-            <div style={S.spinner} />
-            <span>Reading your receipt with AI…</span>
-          </div>
-        )}
-        {result && !scanning && (
-          <div style={S.receiptResult}>
-            <div style={S.receiptResultHeader}>
-              <span>✅ Receipt read</span>
-              <span style={{ fontSize: 11, opacity: 0.7 }}>
-                {result.confidence === "low" ? "⚠️ Low confidence — check!" : "Looks good!"}
-              </span>
-            </div>
-            {result.items?.length > 0 && (
-              <div style={S.receiptItems}>
-                {result.items.map((item, i) => <div key={i} style={S.receiptItem}>• {item}</div>)}
-              </div>
-            )}
-            {result.date && <div style={{ fontSize: 11, opacity: 0.5, marginTop: 4, color: LEGO.black }}>Date: {result.date}</div>}
-            <button style={{ ...S.btnGhostDark, marginTop: 8, fontSize: 12 }} onClick={() => fileRef.current.click()}>📷 Retake photo</button>
-          </div>
-        )}
-        {error && (
-          <div style={S.errorBox}>
-            ⚠️ {error}
-            <button style={{ ...S.btnGhostDark, marginTop: 6, fontSize: 12 }} onClick={() => fileRef.current.click()}>Try again</button>
-          </div>
-        )}
-        {photo && !scanning && (
+        {/* Step 1 — choose how to add it */}
+        {mode === null && (
           <>
-            <input style={S.inputDark} placeholder="What did you buy?" value={label} onChange={e => setLabel(e.target.value)} />
-            <div style={S.amountRow}>
-              <span style={S.poundSign}>£</span>
-              <input style={{ ...S.inputDark, flex: 1, margin: 0 }} placeholder="Amount" type="number"
-                value={amount} onChange={e => setAmount(e.target.value)} />
+            <button style={S.optionBtn} onClick={() => cameraRef.current.click()}>
+              <span style={{ fontSize: 30 }}>📷</span>
+              <span><span style={S.optionTitle}>TAKE A PHOTO</span><span style={S.optionSub}>Snap the receipt now</span></span>
+            </button>
+            <button style={S.optionBtn} onClick={() => uploadRef.current.click()}>
+              <span style={{ fontSize: 30 }}>🖼️</span>
+              <span><span style={S.optionTitle}>UPLOAD A PHOTO</span><span style={S.optionSub}>Pick one from your photos or files</span></span>
+            </button>
+            <button style={S.optionBtn} onClick={() => setMode("manual")}>
+              <span style={{ fontSize: 30 }}>✏️</span>
+              <span><span style={S.optionTitle}>ENTER MANUALLY</span><span style={S.optionSub}>No receipt? Type the details</span></span>
+            </button>
+            <div style={S.row}>
+              <button style={S.btnSecondary} onClick={onClose}>Cancel</button>
             </div>
           </>
         )}
+
+        {/* Step 2 — photo (scan) or manual details */}
+        {mode !== null && (
+          <>
+            {mode === "photo" && photo && (
+              <img src={photo} alt="receipt" style={{ width: "100%", borderRadius: 8, maxHeight: 200, objectFit: "cover", marginBottom: 10 }} />
+            )}
+            {scanning && (
+              <div style={S.scanningBox}>
+                <div style={S.spinner} />
+                <span>Reading your receipt with AI…</span>
+              </div>
+            )}
+            {result && !scanning && (
+              <div style={S.receiptResult}>
+                <div style={S.receiptResultHeader}>
+                  <span>✅ Receipt read</span>
+                  <span style={{ fontSize: 11, opacity: 0.7 }}>
+                    {result.confidence === "low" ? "⚠️ Low confidence — check!" : "Looks good!"}
+                  </span>
+                </div>
+                {result.items?.length > 0 && (
+                  <div style={S.receiptItems}>
+                    {result.items.map((item, i) => <div key={i} style={S.receiptItem}>• {item}</div>)}
+                  </div>
+                )}
+              </div>
+            )}
+            {error && <div style={S.errorBox}>⚠️ {error}</div>}
+
+            {showFields && (
+              <>
+                <input style={S.inputDark} placeholder="What did you buy?" value={label} onChange={e => setLabel(e.target.value)} />
+                <div style={S.amountRow}>
+                  <span style={S.poundSign}>£</span>
+                  <input style={{ ...S.inputDark, flex: 1, margin: 0 }} placeholder="Amount" type="number" inputMode="decimal"
+                    value={amount} onChange={e => setAmount(e.target.value)} />
+                </div>
+                <label style={S.formLabel}>Date</label>
+                <input style={S.inputDark} type="date" value={date} max={todayStr()} onChange={e => setDate(e.target.value)} />
+              </>
+            )}
+
+            {mode === "photo" && !scanning && (
+              <div style={{ display: "flex", gap: 8, marginBottom: 6 }}>
+                <button style={{ ...S.btnGhostDark, fontSize: 12 }} onClick={() => cameraRef.current.click()}>📷 Retake</button>
+                <button style={{ ...S.btnGhostDark, fontSize: 12 }} onClick={() => uploadRef.current.click()}>🖼️ Choose another</button>
+              </div>
+            )}
+            <div style={S.row}>
+              <button style={S.btnSecondary} onClick={() => { setMode(null); setPhoto(null); setResult(null); setError(null); }}>← Back</button>
+              <button style={{ ...S.btnPrimary, opacity: canConfirm ? 1 : 0.4 }}
+                onClick={() => {
+                  if (!canConfirm) return;
+                  onConfirm({
+                    label: label.trim() || result?.store || "Purchase",
+                    amount: amt,
+                    photo: mode === "photo" ? photo : null,
+                    date: date || todayStr(),
+                  });
+                }}>Deduct 💸</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Receive Modal — Christmas / birthday / gift money
+// ─────────────────────────────────────────────────────────────────────────────
+const OCCASIONS = [
+  { id: "birthday",  emoji: "🎂", name: "Birthday"  },
+  { id: "christmas", emoji: "🎄", name: "Christmas" },
+  { id: "gift",      emoji: "🎁", name: "Gift"      },
+  { id: "other",     emoji: "💷", name: "Other"     },
+];
+function ReceiveModal({ onConfirm, onClose }) {
+  const [occasion, setOccasion] = useState("birthday");
+  const [from,     setFrom]     = useState("");
+  const [amount,   setAmount]   = useState("");
+  const [date,     setDate]     = useState(todayStr());
+  const occ = OCCASIONS.find(o => o.id === occasion);
+  const amt = parseFloat(amount) || 0;
+  const who = from.trim();
+  const label = occasion === "other"
+    ? (who || "Money received")
+    : (who ? `${occ.name} money from ${who}` : `${occ.name} money`);
+
+  return (
+    <div style={S.overlay}>
+      <div style={{ ...S.modal, maxHeight: "90vh", overflowY: "auto" }}>
+        <div style={S.studsRow}>
+          {[1,2,3].map(i => <div key={i} style={{ ...S.stud, background: LEGO.green, boxShadow: `0 2px 0 ${LEGO.greenDark}` }} />)}
+        </div>
+        <div style={S.modalTitle}>🎉 MONEY RECEIVED</div>
+
+        <label style={S.formLabel}>What was it for?</label>
+        <div style={S.chipRow}>
+          {OCCASIONS.map(o => (
+            <button key={o.id} onClick={() => setOccasion(o.id)}
+              style={{ ...S.chip, ...(occasion === o.id ? S.chipActive : {}) }}>
+              <span style={{ fontSize: 22 }}>{o.emoji}</span>
+              <span style={{ fontSize: 11, fontWeight: 900 }}>{o.name}</span>
+            </button>
+          ))}
+        </div>
+
+        <input style={S.inputDark} placeholder={occasion === "other" ? "What was it for?" : "Who from? (optional)"}
+          value={from} onChange={e => setFrom(e.target.value)} />
+        <div style={S.amountRow}>
+          <span style={S.poundSign}>£</span>
+          <input style={{ ...S.inputDark, flex: 1, margin: 0 }} placeholder="Amount" type="number" inputMode="decimal"
+            value={amount} onChange={e => setAmount(e.target.value)} />
+        </div>
+        <label style={S.formLabel}>Date received</label>
+        <input style={S.inputDark} type="date" value={date} max={todayStr()} onChange={e => setDate(e.target.value)} />
+
         <div style={S.row}>
           <button style={S.btnSecondary} onClick={onClose}>Cancel</button>
-          <button style={{ ...S.btnPrimary, opacity: canConfirm ? 1 : 0.4 }}
-            onClick={() => {
-              if (!canConfirm) return;
-              onConfirm({ label: label || result?.store || "Purchase", amount: parseFloat(amount), photo, date: result?.date || todayStr() });
-            }}>Deduct 💸</button>
+          <button style={{ ...S.btnPrimary, opacity: amt > 0 ? 1 : 0.4 }}
+            onClick={() => { if (amt > 0) onConfirm({ label, amount: amt, type: occasion, date: date || todayStr() }); }}>
+            Add 🎉
+          </button>
         </div>
       </div>
     </div>
@@ -533,6 +719,30 @@ function SwipeTxRow({ t, onDelete, typeEmoji }) {
   );
 }
 
+// Local backup of the phone cache (Parent Zone). The Google Sheet is the main store.
+function downloadBackup() {
+  const payload = { schema: "kids-tracker-v1", exportedAt: new Date().toISOString(), data: { [CACHE_KEY]: getCachedState() } };
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = "kids-tracker-" + new Date().toISOString().slice(0, 10) + ".json";
+  document.body.appendChild(a); a.click();
+  setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 1000);
+}
+function restoreBackup() {
+  const input = document.createElement("input"); input.type = "file"; input.accept = ".json,application/json";
+  input.onchange = async (e) => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    try {
+      const parsed = JSON.parse(await f.text());
+      if (parsed.schema !== "kids-tracker-v1" || !parsed.data || !parsed.data[CACHE_KEY]) { alert("That doesn't look like a Kids Tracker backup."); return; }
+      if (!confirm("Replace the data on this device with the backup from " + parsed.exportedAt + "?")) return;
+      const restored = { ...parsed.data[CACHE_KEY], updatedAt: Date.now() };   // newest, so it also goes up to the Sheet
+      localStorage.setItem(CACHE_KEY, JSON.stringify(restored)); location.reload();
+    } catch (err) { alert("Restore failed: " + err.message); }
+  };
+  input.click();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Loading Screen
 // ─────────────────────────────────────────────────────────────────────────────
@@ -564,11 +774,13 @@ function App() {
   const [loadError,      setLoadError]      = useState(null);
   const [auth,           setAuth]           = useState(getStoredAuth);
   const [syncStatus,     setSyncStatus]     = useState("idle");
+  const [syncError,      setSyncError]      = useState(null);
   const [state,          setState]          = useState(defaults);
   const [tab,            setTab]            = useState("home");
   const [showPin,        setShowPin]        = useState(false);
   const [showReceipt,    setShowReceipt]    = useState(false);
   const [showInvest,     setShowInvest]     = useState(false);
+  const [showReceive,    setShowReceive]    = useState(false);
   const [parentUnlocked, setParentUnlocked] = useState(false);
   const [gift,           setGift]           = useState({ label: "", amount: "" });
   const [pf,             setPf]             = useState({ name: defaults.name, pocketAmount: defaults.pocketAmount, investRate: defaults.investRate });
@@ -582,40 +794,46 @@ function App() {
     // Implicit flow: token arrives in URL hash (#access_token=...&state=...&expires_in=...)
     const hash        = new URLSearchParams(window.location.hash.slice(1));
     const accessToken = hash.get("access_token");
+    const authError   = hash.get("error");
     const expiresIn   = parseInt(hash.get("expires_in") || "3600", 10);
     const returnState = hash.get("state");
     const storedState = localStorage.getItem("oauth_state");
 
+    // Apply accrual (weekly pocket money etc). If it changed anything, let the auto-save
+    // run straight away so the new entries reach the phone cache AND the Sheet.
     const applyState = (raw) => {
-      const { state: accrued } = applyAccrual({ ...defaults, ...raw });
+      const { state: accrued, changed } = applyAccrual({ ...defaults, ...raw });
+      skipSaveRef.current = !changed;
       setState(accrued);
       setPf({ name: accrued.name, pocketAmount: accrued.pocketAmount, investRate: accrued.investRate });
     };
+    const useCache = (msg) => { applyState(getCachedState()); if (msg) setLoadError(msg); setLoading(false); };
 
-    if (accessToken && returnState === storedState) {
-      // Clean up state key and remove hash from URL
+    if (authError) {
+      // Silent refresh was refused (Google wants the user to sign in again) — fall back to cache
+      localStorage.removeItem("oauth_state");
+      window.history.replaceState({}, document.title, window.location.pathname);
+      useCache("Your Google session has expired — go to Parent Zone and tap Reconnect so changes save to the Sheet.");
+    } else if (accessToken && returnState === storedState) {
       localStorage.removeItem("oauth_state");
       window.history.replaceState({}, document.title, window.location.pathname);
       const newAuth = { access_token: accessToken, refresh_token: null, expires_at: Date.now() + expiresIn * 1000 };
       storeAuth(newAuth); setAuth(newAuth);
-      loadFromSheets(accessToken)
-        .then(async sheetsData => {
-          // If Sheets is empty but local cache has data, push local data UP to Sheets
-          const local = getCachedState();
-          const sheetsEmpty = sheetsData.balance === 0 && sheetsData.income.length === 0 && sheetsData.expenses.length === 0;
-          const haveLocal   = local.balance > 0 || local.income.length > 0 || local.expenses.length > 0;
-          if (sheetsEmpty && haveLocal) { await saveToSheets(accessToken, local); return local; }
-          return sheetsData;
-        })
+      syncOnOpen(accessToken)
         .then(data => { applyState(data); setLoading(false); })
-        .catch((err) => { applyState(getCachedState()); setLoadError("Connected to Google but couldn't load sheet data. Error: " + (err?.message ?? "unknown")); setLoading(false); });
+        .catch((err) => useCache("Connected to Google but couldn't sync. " + (err?.message ?? "")));
     } else if (auth && IS_CONFIGURED) {
-      getValidToken(auth, setAuth)
-        .then(token => { if (!token) { applyState(getCachedState()); setLoading(false); return; } return loadFromSheets(token); })
-        .then(data => { if (data) { applyState(data); setLoading(false); } })
-        .catch((err) => { applyState(getCachedState()); setLoadError("Couldn't load sheet data: " + (err?.message ?? "unknown")); setLoading(false); });
+      if (tokenIsLive(auth)) {
+        syncOnOpen(auth.access_token)
+          .then(data => { applyState(data); setLoading(false); })
+          .catch((err) => useCache("Couldn't reach Google Sheets — using saved data. " + (err?.message ?? "")));
+      } else if (canTrySilent()) {
+        initiateGoogleAuth("silent");          // quick automatic refresh, then comes straight back
+      } else {
+        useCache("Not syncing — Google session expired. Parent Zone → Reconnect.");
+      }
     } else {
-      applyState(getCachedState()); setLoading(false);
+      useCache();
     }
   }, []); // eslint-disable-line
 
@@ -623,28 +841,39 @@ function App() {
   useEffect(() => {
     if (loading) return;
     if (skipSaveRef.current) { skipSaveRef.current = false; return; }
-    localStorage.setItem(CACHE_KEY, JSON.stringify(state));
+    // Phone cache first. Never let a full/blocked cache crash the app.
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(state)); }
+    catch { setLoadError("Phone storage is full — older receipt photos may need removing."); }
     if (!auth || !IS_CONFIGURED) return;
     setSyncStatus("saving");
     clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(async () => {
       try {
-        const token = await getValidToken(auth, setAuth);
-        if (!token) throw new Error();
+        const token = await getValidToken(auth);
+        if (!token) throw new Error("Google session expired — tap Reconnect in Parent Zone");
         await saveToSheets(token, state);
+        setSyncError(null);
         setSyncStatus("saved");
         setTimeout(() => setSyncStatus("idle"), 2500);
-      } catch { setSyncStatus("error"); }
+      } catch (err) { setSyncError(err?.message ?? "unknown"); setSyncStatus("error"); }
     }, 800);
   }, [state]); // eslint-disable-line
 
   // ── Helpers ───────────────────────────────────────────────────────────────
-  const update = (patch) => setState(s => ({ ...s, ...patch }));
+  const update = (patch) => setState(s => ({ ...s, ...patch, updatedAt: Date.now() }));
   const pop    = () => { setCoinPop(true); setTimeout(() => setCoinPop(false), 900); };
 
-  const addIncome = (label, amount, type = "gift") => {
-    update({ balance: state.balance + amount, income: [...state.income, { id: Date.now(), label, amount, date: todayStr(), type }] });
+  const addIncome = (label, amount, type = "gift", date = todayStr()) => {
+    update({ balance: state.balance + amount, income: [...state.income, { id: Date.now(), label, amount, date, type }] });
     pop();
+  };
+  const addReceived = ({ label, amount, type, date }) => { addIncome(label, amount, type, date); setShowReceive(false); };
+  const syncNow = async () => {
+    const token = await getValidToken(auth);
+    if (!token) { initiateGoogleAuth("reconnect"); return; }
+    setSyncStatus("saving");
+    try { await saveToSheets(token, state); setSyncError(null); setSyncStatus("saved"); setTimeout(() => setSyncStatus("idle"), 2500); }
+    catch (err) { setSyncError(err?.message ?? "unknown"); setSyncStatus("error"); }
   };
   const addExpense = ({ label, amount, photo, date }) => {
     update({ balance: Math.max(0, state.balance - amount), expenses: [...state.expenses, { id: Date.now(), label, amount, date, photo }] });
@@ -662,12 +891,15 @@ function App() {
   const allTransactions = [
     ...state.income.map(i  => ({ ...i, kind: "in" })),
     ...state.expenses.map(e => ({ ...e, kind: "out" })),
-  ].sort((a, b) => b.id - a.id);
-  const typeEmoji = (t) => t === "pocket" ? "💰" : t === "investment_return" ? "📈" : "🎁";
+  ].sort((a, b) => (b.date || "").localeCompare(a.date || "") || (parseFloat(b.id) - parseFloat(a.id)));
+  const typeEmoji = (t) => t === "pocket" ? "💰" : t === "investment_return" ? "📈"
+    : t === "birthday" ? "🎂" : t === "christmas" ? "🎄" : t === "other" ? "💷" : "🎁";
+  const sessionExpired = !!auth && !tokenIsLive(auth);
 
   const syncBadge = syncStatus === "saving" ? { icon: "⏳", text: "Saving…",    color: LEGO.yellow }
     : syncStatus === "saved"  ? { icon: "✅", text: "Synced",     color: LEGO.green  }
-    : syncStatus === "error"  ? { icon: "⚠️", text: "Sync error", color: LEGO.red    }
+    : syncStatus === "error"  ? { icon: "⚠️", text: "Not saved — tap", color: LEGO.red, tap: true }
+    : sessionExpired          ? { icon: "⚠️", text: "Not syncing — tap", color: LEGO.red, tap: true }
     : null;
 
   if (loading) return <LoadingScreen />;
@@ -698,7 +930,8 @@ function App() {
 
       {/* Sync badge */}
       {syncBadge && (
-        <div style={{
+        <div onClick={syncBadge.tap ? syncNow : undefined} style={{
+          cursor: syncBadge.tap ? "pointer" : "default",
           position: "fixed", top: 12, right: 12, zIndex: 200,
           background: LEGO.black, border: `2px solid ${syncBadge.color}`,
           borderRadius: 6, padding: "5px 12px",
@@ -732,6 +965,7 @@ function App() {
       )}
       {showReceipt && <ReceiptModal onConfirm={addExpense} onClose={() => setShowReceipt(false)} />}
       {showInvest  && <InvestModal balance={state.balance} rate={state.investRate} onConfirm={doInvest} onClose={() => setShowInvest(false)} />}
+      {showReceive && <ReceiveModal onConfirm={addReceived} onClose={() => setShowReceive(false)} />}
 
       {/* ── HOME TAB ──────────────────────────────────────────────────────── */}
       {tab === "home" && (
@@ -766,6 +1000,12 @@ function App() {
               onClick={() => setShowReceipt(true)}>
               <span style={S.actionIcon}>🧾</span>
               <span style={S.actionLabel}>SPEND</span>
+            </button>
+            <button
+              style={{ ...S.actionBtn, background: LEGO.green, boxShadow: `0 7px 0 ${LEGO.greenDark}, 0 8px 3px rgba(0,0,0,0.3)` }}
+              onClick={() => setShowReceive(true)}>
+              <span style={S.actionIcon}>🎁</span>
+              <span style={S.actionLabel}>RECEIVE</span>
             </button>
             <button
               style={{ ...S.actionBtn, background: LEGO.blue, boxShadow: `0 7px 0 ${LEGO.blueDark}, 0 8px 3px rgba(0,0,0,0.3)` }}
@@ -857,20 +1097,33 @@ function App() {
             ) : auth ? (
               <>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
-                  <span style={{ fontSize: 20 }}>✅</span>
+                  <span style={{ fontSize: 20 }}>{sessionExpired || syncStatus === "error" ? "⚠️" : "✅"}</span>
                   <div>
-                    <div style={{ fontSize: 13, color: LEGO.green, fontWeight: 800 }}>Connected to Google Sheets</div>
-                    <div style={{ fontSize: 11, color: "rgba(0,0,0,0.4)", marginTop: 2, fontWeight: 700 }}>Data syncs automatically</div>
+                    <div style={{ fontSize: 13, color: sessionExpired || syncStatus === "error" ? LEGO.red : LEGO.green, fontWeight: 800 }}>
+                      {sessionExpired ? "Google session expired — not saving to Sheet"
+                        : syncStatus === "error" ? "Last save failed"
+                        : "Connected to Google Sheets"}
+                    </div>
+                    <div style={{ fontSize: 11, color: "rgba(0,0,0,0.4)", marginTop: 2, fontWeight: 700 }}>
+                      {syncError && syncStatus === "error" ? syncError
+                        : sessionExpired ? "Changes are kept on this device and sent when you reconnect"
+                        : "Data syncs automatically"}
+                    </div>
                   </div>
                 </div>
-                <button style={{ ...S.btnSecondary, fontSize: 14 }} onClick={disconnectGoogle}>Disconnect Google</button>
+                <div style={{ display: "flex", gap: 10 }}>
+                  <button style={{ ...S.btnPrimary, fontSize: 14 }} onClick={syncNow}>
+                    {sessionExpired ? "🔗 RECONNECT" : "📤 SYNC NOW"}
+                  </button>
+                  <button style={{ ...S.btnSecondary, fontSize: 14 }} onClick={disconnectGoogle}>Disconnect</button>
+                </div>
               </>
             ) : (
               <>
                 <div style={{ fontSize: 13, color: "rgba(0,0,0,0.55)", lineHeight: 1.7, marginBottom: 14, fontWeight: 700 }}>
                   Connect Google Sheets to save data across devices and browser clears.
                 </div>
-                <button style={S.btnPrimary} onClick={initiateGoogleAuth}>🔗 CONNECT GOOGLE SHEETS</button>
+                <button style={S.btnPrimary} onClick={() => initiateGoogleAuth("consent")}>🔗 CONNECT GOOGLE SHEETS</button>
               </>
             )}
           </div>
@@ -894,6 +1147,18 @@ function App() {
               addIncome(gift.label, amt, "gift");
               setGift({ label: "", amount: "" });
             }}>ADD TO BALANCE 🎉</button>
+          </div>
+
+          {/* Local backup */}
+          <div style={{ ...S.card, boxShadow: `0 7px 0 rgba(0,0,0,0.2)` }}>
+            <div style={S.cardTitle}>💾 BACKUP</div>
+            <div style={{ fontSize: 12, color: "rgba(0,0,0,0.45)", marginBottom: 12, fontWeight: 700 }}>
+              A copy of this device's data as a file. The Google Sheet is still the main store.
+            </div>
+            <div style={{ display: "flex", gap: 10 }}>
+              <button style={{ ...S.btnSecondary, fontSize: 14 }} onClick={downloadBackup}>⬇ Download</button>
+              <button style={{ ...S.btnSecondary, fontSize: 14 }} onClick={restoreBackup}>⬆ Restore</button>
+            </div>
           </div>
 
           {/* Pocket money — yellow brick */}
@@ -1026,15 +1291,35 @@ const S = {
   },
 
   // Action buttons
-  actionGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14, marginBottom: 26 },
+  actionGrid: { display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10, marginBottom: 26 },
   actionBtn: {
-    borderRadius: 8, padding: "18px 12px",
+    borderRadius: 8, padding: "18px 6px",
     display: "flex", flexDirection: "column", alignItems: "center", gap: 6,
     border: "2px solid rgba(0,0,0,0.25)",
     transition: "transform .1s",
   },
-  actionIcon:  { fontSize: 32 },
-  actionLabel: { fontFamily: "'Bangers', cursive", fontSize: 20, color: "#fff", letterSpacing: 1.5 },
+  actionIcon:  { fontSize: 30 },
+  actionLabel: { fontFamily: "'Bangers', cursive", fontSize: 18, color: "#fff", letterSpacing: 1 },
+
+  // Spend modal — choose-how-to-add buttons
+  optionBtn: {
+    width: "100%", display: "flex", alignItems: "center", gap: 14, textAlign: "left",
+    background: LEGO.white, color: LEGO.black,
+    border: "2px solid rgba(0,0,0,0.2)", borderRadius: 8,
+    padding: "14px 16px", marginBottom: 12,
+    boxShadow: "0 5px 0 rgba(0,0,0,0.15)",
+  },
+  optionTitle: { display: "block", fontFamily: "'Bangers', cursive", fontSize: 20, letterSpacing: 1.5 },
+  optionSub:   { display: "block", fontSize: 12, fontWeight: 700, color: "rgba(0,0,0,0.5)", marginTop: 2 },
+
+  // Receive modal — occasion chips
+  chipRow:    { display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 12 },
+  chip: {
+    display: "flex", flexDirection: "column", alignItems: "center", gap: 2,
+    padding: "10px 2px", borderRadius: 8, background: "rgba(0,0,0,0.06)", color: LEGO.black,
+    border: "2px solid rgba(0,0,0,0.15)",
+  },
+  chipActive: { background: LEGO.yellow, border: `2px solid ${LEGO.black}`, boxShadow: `0 3px 0 ${LEGO.yellowDark}` },
 
   // Sections
   section:      { marginBottom: 26 },
@@ -1246,61 +1531,6 @@ const S = {
 ReactDOM.createRoot(document.getElementById('root')).render(<App />);
 </script>
 
-<script>
-// --- Data widget: Export / Import / Reset --------------------------------
-// Caches the local snapshot; the canonical store is now the linked Google Sheet,
-// but this is still useful for offline backups and moving state between devices
-// before a Sheet sync. Schema: kids-tracker-v1.
-(function setupDataWidget() {
-  const KEYS = ['aspire_kids_money_v2'];
-  const SCHEMA = 'kids-tracker-v1';
-  function readAll(){const o={};KEYS.forEach(k=>{const v=localStorage.getItem(k);if(v!==null){try{o[k]=JSON.parse(v);}catch(_){o[k]=v;}}});return o;}
-  function writeAll(b){KEYS.forEach(k=>{if(b[k]!==undefined){const v=typeof b[k]==='string'?b[k]:JSON.stringify(b[k]);localStorage.setItem(k,v);}});}
-  function deviceTag(){if(/iPhone|iPad|iPod/.test(navigator.userAgent))return'iOS';if(/Mac/.test(navigator.userAgent))return'Mac';if(/Android/.test(navigator.userAgent))return'Android';return'Other';}
-  function exportData(){
-    const payload={schema:SCHEMA,exportedAt:new Date().toISOString(),device:deviceTag(),data:readAll()};
-    const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
-    const url=URL.createObjectURL(blob);
-    const ts=new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
-    const a=document.createElement('a');a.href=url;a.download='kids-tracker-'+ts+'.json';document.body.appendChild(a);a.click();
-    setTimeout(()=>{document.body.removeChild(a);URL.revokeObjectURL(url);},1000);
-  }
-  function importData(){
-    const input=document.createElement('input');input.type='file';input.accept='.json,application/json';
-    input.onchange=async e=>{
-      const file=e.target.files&&e.target.files[0];if(!file)return;
-      try{
-        const parsed=JSON.parse(await file.text());
-        if(parsed.schema!==SCHEMA||!parsed.data){alert("That file doesn't look like a Kids Tracker backup.");return;}
-        if(!confirm('Import will REPLACE the LOCAL CACHE in this browser.\n\nExported from '+(parsed.device||'?')+' at '+parsed.exportedAt+'\n\nNote: the canonical store is your linked Google Sheet — that won\'t change unless the tracker pushes the new state to it. Proceed?'))return;
-        writeAll(parsed.data);location.reload();
-      }catch(err){alert('Import failed: '+err.message);}
-    };
-    input.click();
-  }
-  function resetToDefaults(){
-    if(!confirm('Clear the local cache in this browser?\n\nThe linked Google Sheet is untouched; data will re-load from there on next sync.'))return;
-    KEYS.forEach(k=>localStorage.removeItem(k));location.reload();
-  }
-  function btn(label,title,onClick){
-    const b=document.createElement('button');b.textContent=label;b.title=title;
-    b.style.cssText='background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:5px;padding:6px 10px;cursor:pointer;font-size:12px;font-family:inherit;line-height:1;';
-    b.onmouseover=()=>{b.style.borderColor='#3b82f6';};
-    b.onmouseout =()=>{b.style.borderColor='#334155';};
-    b.onclick=onClick;return b;
-  }
-  function mount(){
-    if(document.getElementById('kids-data-widget'))return;
-    const wrap=document.createElement('div');wrap.id='kids-data-widget';
-    wrap.style.cssText='position:fixed;bottom:14px;right:14px;display:flex;gap:6px;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:6px;z-index:9999;font-family:-apple-system,BlinkMacSystemFont,sans-serif;box-shadow:0 6px 18px rgba(0,0,0,0.45)';
-    wrap.appendChild(btn('⬇ Export','Download a JSON backup of the local cache',exportData));
-    wrap.appendChild(btn('⬆ Import','Restore the local cache from a JSON backup',importData));
-    wrap.appendChild(btn('↺ Reset','Clear the local cache (Sheet is untouched)',resetToDefaults));
-    document.body.appendChild(wrap);
-  }
-  if(document.readyState!=='loading') setTimeout(mount, 100);
-  else document.addEventListener('DOMContentLoaded', () => setTimeout(mount, 100));
-})();
-</script>
+
 </body>
 </html>
